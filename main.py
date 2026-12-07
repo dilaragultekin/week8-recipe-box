@@ -15,7 +15,6 @@ import math
 import re
 import sqlite3
 from contextlib import closing
-from decimal import ROUND_HALF_UP, Decimal
 from fractions import Fraction
 from pathlib import Path
 
@@ -133,20 +132,24 @@ def _parse_number(text: str) -> Fraction | None:
 
 
 def _format_number(value: Fraction) -> str:
-    """Format a non-negative quantity as a plain decimal, never in scientific notation.
+    """Format a non-negative quantity as a plain decimal (never scientific notation).
 
-    Whole numbers print as integers; amounts >= 0.01 are rounded to 2 decimals; smaller
-    non-zero amounts keep 3 significant digits (e.g. 0.00001234 -> "0.0000123").
+    Whole numbers print as integers; values >= 1 are rounded to 2 decimals; values < 1
+    keep 3 significant figures (0.0149 -> "0.0149", 1/3 -> "0.333"). Rounding is half-up
+    and done with exact integer arithmetic, so any magnitude is safe.
     """
     if value.denominator == 1:
         return str(value.numerator)
-    d = Decimal(value.numerator) / Decimal(value.denominator)
-    if d >= Decimal("0.01"):
-        q = Decimal("0.01")
-    else:  # keep 3 significant digits for tiny amounts
-        q = Decimal(1).scaleb(d.adjusted() - 2)
-    s = format(d.quantize(q, rounding=ROUND_HALF_UP), "f")
-    return s.rstrip("0").rstrip(".") if "." in s else s
+    if value >= 1:
+        places = 2
+    else:  # 3 significant figures: find exponent e with 10**e <= value < 10**(e+1)
+        e = len(str(value.numerator)) - len(str(value.denominator))
+        if Fraction(10) ** e > value:
+            e -= 1
+        places = 2 - e
+    scaled = math.floor(value * 10**places + Fraction(1, 2))
+    digits = str(scaled).rjust(places + 1, "0")
+    return (digits[:-places] + "." + digits[-places:]).rstrip("0").rstrip(".")
 
 
 def scale_ingredient(ingredient: str, factor: float) -> str:
@@ -159,6 +162,8 @@ def scale_ingredient(ingredient: str, factor: float) -> str:
         return ingredient
     # Exact factor: repr() gives the shortest decimal for the float (0.1 -> 1/10).
     f = Fraction(repr(float(factor)))
+    if f == 1:  # scaling by 1 never rewrites the line
+        return ingredient
     first = _parse_number(m.group(2))
     if first is None:
         return ingredient
