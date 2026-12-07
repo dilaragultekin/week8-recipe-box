@@ -1,0 +1,137 @@
+diff --git a/main.py b/main.py
+index bd92d63..1646a73 100644
+--- a/main.py
++++ b/main.py
+@@ -15,7 +15,6 @@ import math
+ import re
+ import sqlite3
+ from contextlib import closing
+-from decimal import ROUND_HALF_UP, Decimal
+ from fractions import Fraction
+ from pathlib import Path
+ 
+@@ -133,20 +132,24 @@ def _parse_number(text: str) -> Fraction | None:
+ 
+ 
+ def _format_number(value: Fraction) -> str:
+-    """Format a non-negative quantity as a plain decimal, never in scientific notation.
++    """Format a non-negative quantity as a plain decimal (never scientific notation).
+ 
+-    Whole numbers print as integers; amounts >= 0.01 are rounded to 2 decimals; smaller
+-    non-zero amounts keep 3 significant digits (e.g. 0.00001234 -> "0.0000123").
++    Whole numbers print as integers; values >= 1 are rounded to 2 decimals; values < 1
++    keep 3 significant figures (0.0149 -> "0.0149", 1/3 -> "0.333"). Rounding is half-up
++    and done with exact integer arithmetic, so any magnitude is safe.
+     """
+     if value.denominator == 1:
+         return str(value.numerator)
+-    d = Decimal(value.numerator) / Decimal(value.denominator)
+-    if d >= Decimal("0.01"):
+-        q = Decimal("0.01")
+-    else:  # keep 3 significant digits for tiny amounts
+-        q = Decimal(1).scaleb(d.adjusted() - 2)
+-    s = format(d.quantize(q, rounding=ROUND_HALF_UP), "f")
+-    return s.rstrip("0").rstrip(".") if "." in s else s
++    if value >= 1:
++        places = 2
++    else:  # 3 significant figures: find exponent e with 10**e <= value < 10**(e+1)
++        e = len(str(value.numerator)) - len(str(value.denominator))
++        if Fraction(10) ** e > value:
++            e -= 1
++        places = 2 - e
++    scaled = math.floor(value * 10**places + Fraction(1, 2))
++    digits = str(scaled).rjust(places + 1, "0")
++    return (digits[:-places] + "." + digits[-places:]).rstrip("0").rstrip(".")
+ 
+ 
+ def scale_ingredient(ingredient: str, factor: float) -> str:
+@@ -159,6 +162,8 @@ def scale_ingredient(ingredient: str, factor: float) -> str:
+         return ingredient
+     # Exact factor: repr() gives the shortest decimal for the float (0.1 -> 1/10).
+     f = Fraction(repr(float(factor)))
++    if f == 1:  # scaling by 1 never rewrites the line
++        return ingredient
+     first = _parse_number(m.group(2))
+     if first is None:
+         return ingredient
+diff --git a/test_scaling.py b/test_scaling.py
+index c23eb77..d8b4fc9 100644
+--- a/test_scaling.py
++++ b/test_scaling.py
+@@ -1,7 +1,9 @@
++from fractions import Fraction
++
+ import pytest
+ from fastapi.testclient import TestClient
+ 
+-from main import app, scale_ingredient
++from main import _format_number, app, scale_ingredient
+ 
+ client = TestClient(app)
+ 
+@@ -37,6 +39,10 @@ def test_scaled_does_not_modify_stored_recipe():
+         ("1,5 l water", 2, "3 l water"),
+         ("1/2 tsp salt", 2, "1 tsp salt"),
+         ("1 1/2 cups sugar", 2, "3 cups sugar"),
++        ("1/3 cup sugar", 1, "1/3 cup sugar"),
++        ("1/3 cup sugar", 2, "0.667 cup sugar"),
++        ("100 g butter", 0.125, "12.5 g butter"),
++        ("1 g x", 0.9996, "1 g x"),
+         ("½ cup oil", 3, "1.5 cup oil"),
+         ("1½ cups oats", 2, "3 cups oats"),
+         ("2-3 cloves garlic", 2, "4-6 cloves garlic"),
+@@ -44,7 +50,8 @@ def test_scaled_does_not_modify_stored_recipe():
+         ("1 egg", 1.5, "1.5 egg"),
+         ("100 g butter", 1 / 3, "33.33 g butter"),
+         ("1,500 g flour", 2, "3000 g flour"),
+-        ("1,000,000 g sugar", 1, "1000000 g sugar"),
++        ("1,000,000 g sugar", 1, "1,000,000 g sugar"),
++        ("1,000,000 g sugar", 2, "2000000 g sugar"),
+         ("1,500.5 g flour", 2, "3001 g flour"),
+         ("1,5000 g x", 2, "3 g x"),
+         ("200 g flour", 0.00001, "0.002 g flour"),
+@@ -87,4 +94,43 @@ def test_scale_ingredient_never_scientific_notation(factor):
+ def test_scaled_endpoint_thousands_and_small_factor():
+     rid = _create(["1,500 g flour", "200 g sugar"])
+     body = client.get(f"/recipes/{rid}/scaled", params={"factor": "0.00001"}).json()
+-    assert body["ingredients"] == ["0.02 g flour", "0.002 g sugar"]
++    assert body["ingredients"] == ["0.015 g flour", "0.002 g sugar"]
++
++
++@pytest.mark.parametrize(
++    "value,expected",
++    [
++        ("0.00999", "0.00999"),
++        ("0.01", "0.01"),
++        ("0.0123", "0.0123"),
++        ("0.0149", "0.0149"),
++        ("0.015", "0.015"),
++        ("0.125", "0.125"),
++        ("0.99949", "0.999"),
++        ("1.005", "1.01"),
++        ("33.333", "33.33"),
++    ],
++)
++def test_format_number_consistent_rounding(value, expected):
++    assert _format_number(Fraction(value)) == expected
++
++
++@pytest.mark.parametrize("value", ["0.00999", "0.0123", "0.0149", "0.015", "0.125"])
++def test_scale_by_one_keeps_small_values(value):
++    assert scale_ingredient(f"{value} g x", 1) == f"{value} g x"
++
++
++def test_scale_by_half_near_boundary():
++    assert scale_ingredient("0.0298 g x", 0.5) == "0.0149 g x"
++    assert scale_ingredient("0.03 g x", 0.5) == "0.015 g x"
++
++
++@pytest.mark.parametrize("factor", ["1e30", "1e300"])
++def test_scaled_huge_factor_does_not_crash(factor):
++    rid = _create(["1/3 cup sugar", "2 eggs"])
++    c = TestClient(app, raise_server_exceptions=False)
++    r = c.get(f"/recipes/{rid}/scaled", params={"factor": factor})
++    assert r.status_code == 200
++    first, second = (i.split(" ")[0] for i in r.json()["ingredients"])
++    assert "e" not in first.lower() and first.startswith("333333")
++    assert "e" not in second.lower() and second.startswith("2") and set(second[1:]) <= {"0"}

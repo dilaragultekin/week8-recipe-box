@@ -1,0 +1,14 @@
+# Counterfactual: what if both agents had appended their code at the end of main.py?
+# (scratch clone, starting from the same base commit dd95f10)
+
+$ git checkout dd95f10 -b sim-a   # append a route at end of main.py, commit
+$ git checkout dd95f10 -b sim-b   # append a different route at end of main.py, commit
+$ git checkout sim-a && git merge sim-b
+CONFLICT (content): Merge conflict in main.py
+Automatic merge failed; fix conflicts and then commit the result.
+
+# Real run with the region-ownership rules (A: append after get_recipe; B: edit only list_recipes;
+# tests and notes in separate new files):
+$ git merge --no-ff task-a   -> merged cleanly
+$ git merge --no-ff task-b   -> Auto-merging main.py ... merged cleanly
+$ pytest                     -> 20 passed
