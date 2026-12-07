@@ -11,11 +11,15 @@ Test:
     pytest
 """
 import json
+import math
+import re
 import sqlite3
 from contextlib import closing
+from decimal import ROUND_HALF_UP, Decimal
+from fractions import Fraction
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
@@ -96,25 +100,23 @@ def get_recipe(recipe_id: int):
 
 
 # --- Ingredient scaling -------------------------------------------------------
-import math
-import re
-from fractions import Fraction
-
-from fastapi import Query
-
 _UNICODE_FRACTIONS = {
     "¼": Fraction(1, 4), "½": Fraction(1, 2), "¾": Fraction(3, 4),
     "⅓": Fraction(1, 3), "⅔": Fraction(2, 3), "⅛": Fraction(1, 8),
     "⅜": Fraction(3, 8), "⅝": Fraction(5, 8), "⅞": Fraction(7, 8),
 }
 _UF = "".join(_UNICODE_FRACTIONS)
-# One quantity: "1 1/2", "1½", "1/2", "½", "1.5", "1,5", "200".
-_NUM = rf"(?:\d+\s+\d+/\d+|\d+\s*[{_UF}]|\d+/\d+|[{_UF}]|\d+(?:[.,]\d+)?)"
+# A number with thousands separators: "1,500", "1,000,000", "1,500.25".
+_THOUSANDS = r"\d{1,3}(?:,\d{3})+(?![\d,])(?:\.\d+)?"
+_THOUSANDS_RE = re.compile(rf"^{_THOUSANDS}$")
+# One quantity: "1 1/2", "1½", "1/2", "½", "1,500", "1.5", "1,5", "200".
+_NUM = rf"(?:\d+\s+\d+/\d+|\d+\s*[{_UF}]|\d+/\d+|[{_UF}]|{_THOUSANDS}|\d+(?:[.,]\d+)?)"
 # Leading quantity, optionally a range ("2-3", "2 – 3", "2 to 3").
 _QTY_RE = re.compile(rf"^(\s*)({_NUM})(?:(\s*(?:-|–|to)\s*)({_NUM}))?(?![\d/])")
 
 
 def _parse_number(text: str) -> Fraction | None:
+    """Parse one matched quantity ("200", "1,500", "1,5", "1/2", "1 1/2", "1½") exactly; None if invalid."""
     text = text.strip()
     try:
         if text[-1] in _UNICODE_FRACTIONS:
@@ -123,16 +125,28 @@ def _parse_number(text: str) -> Fraction | None:
         if " " in text:  # mixed number "1 1/2"
             whole, frac = text.split()
             return Fraction(int(whole)) + Fraction(frac)
-        return Fraction(text.replace(",", "."))
+        if _THOUSANDS_RE.match(text):  # "1,500" -> 1500
+            return Fraction(text.replace(",", ""))
+        return Fraction(text.replace(",", "."))  # "1,5" is a decimal comma
     except (ValueError, ZeroDivisionError):
         return None
 
 
 def _format_number(value: Fraction) -> str:
+    """Format a non-negative quantity as a plain decimal, never in scientific notation.
+
+    Whole numbers print as integers; amounts >= 0.01 are rounded to 2 decimals; smaller
+    non-zero amounts keep 3 significant digits (e.g. 0.00001234 -> "0.0000123").
+    """
     if value.denominator == 1:
         return str(value.numerator)
-    s = f"{float(value):.2f}".rstrip("0").rstrip(".")
-    return s if s not in ("0", "-0") else f"{float(value):.3g}"
+    d = Decimal(value.numerator) / Decimal(value.denominator)
+    if d >= Decimal("0.01"):
+        q = Decimal("0.01")
+    else:  # keep 3 significant digits for tiny amounts
+        q = Decimal(1).scaleb(d.adjusted() - 2)
+    s = format(d.quantize(q, rounding=ROUND_HALF_UP), "f")
+    return s.rstrip("0").rstrip(".") if "." in s else s
 
 
 def scale_ingredient(ingredient: str, factor: float) -> str:
@@ -143,7 +157,8 @@ def scale_ingredient(ingredient: str, factor: float) -> str:
     m = _QTY_RE.match(ingredient)
     if not m:
         return ingredient
-    f = Fraction(factor).limit_denominator(10_000)
+    # Exact factor: repr() gives the shortest decimal for the float (0.1 -> 1/10).
+    f = Fraction(repr(float(factor)))
     first = _parse_number(m.group(2))
     if first is None:
         return ingredient
@@ -158,6 +173,7 @@ def scale_ingredient(ingredient: str, factor: float) -> str:
 
 @app.get("/recipes/{recipe_id}/scaled")
 def get_scaled_recipe(recipe_id: int, factor: float = Query(..., gt=0)):
+    """Return the recipe with every ingredient's leading quantity multiplied by `factor` (> 0, finite)."""
     if not math.isfinite(factor):
         raise HTTPException(status_code=422, detail="factor must be a finite number")
     recipe = get_recipe(recipe_id)

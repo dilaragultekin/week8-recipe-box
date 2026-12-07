@@ -43,6 +43,15 @@ def test_scaled_does_not_modify_stored_recipe():
         ("2 to 3 apples", 2, "4 to 6 apples"),
         ("1 egg", 1.5, "1.5 egg"),
         ("100 g butter", 1 / 3, "33.33 g butter"),
+        ("1,500 g flour", 2, "3000 g flour"),
+        ("1,000,000 g sugar", 1, "1000000 g sugar"),
+        ("1,500.5 g flour", 2, "3001 g flour"),
+        ("1,5000 g x", 2, "3 g x"),
+        ("200 g flour", 0.00001, "0.002 g flour"),
+        ("1 g salt", 0.00002, "0.00002 g salt"),
+        ("0.001 g x", 0.01, "0.00001 g x"),
+        ("1 g x", 1e-9, "0.000000001 g x"),
+        ("200 g flour", 0.1, "20 g flour"),
         ("pinch of salt", 2, "pinch of salt"),
         ("", 2, ""),
     ],
@@ -66,3 +75,16 @@ def test_scaled_invalid_factor_422(factor):
 def test_scaled_missing_factor_422():
     rid = _create(["200 g flour"])
     assert client.get(f"/recipes/{rid}/scaled").status_code == 422
+
+
+@pytest.mark.parametrize("factor", [1e-5, 1e-9, 1e-12, 0.3, 1e6, 123456.789])
+def test_scale_ingredient_never_scientific_notation(factor):
+    out = scale_ingredient("0.001 g x", factor)
+    assert "e" not in out.split(" ")[0].lower()
+    assert out.split(" ")[0] != "0"
+
+
+def test_scaled_endpoint_thousands_and_small_factor():
+    rid = _create(["1,500 g flour", "200 g sugar"])
+    body = client.get(f"/recipes/{rid}/scaled", params={"factor": "0.00001"}).json()
+    assert body["ingredients"] == ["0.02 g flour", "0.002 g sugar"]
